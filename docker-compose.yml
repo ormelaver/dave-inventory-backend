@@ -1,0 +1,179 @@
+# The dave.io engineering assignment: the handout's databases and inventory
+# simulator, plus the backend (redis, migrate, receiver, worker,
+# findings-consumer).
+#
+# Bring everything up with:
+#   cp .env.example .env
+#   docker compose up -d
+#
+# Credentials and ports come from .env — see .env.example. Postgres, Neo4j,
+# the simulator and the receiver are published on localhost. Redis is not:
+# only the backend's services use it.
+
+# Settings shared by the backend's processes. Inside compose they reach the
+# other services by service name, so these do not come from DATABASE_URL and
+# INVENTORY_API_URL in .env, which are written for use from the host.
+x-backend: &backend
+  build: ./backend
+  restart: unless-stopped
+  environment: &backend-env
+    DATABASE_URL: postgres://${POSTGRES_USER:-dave}:${POSTGRES_PASSWORD:-dave}@postgres:5432/${POSTGRES_DB:-dave}
+    REDIS_URL: redis://redis:6379
+    INVENTORY_API_URL: http://inventory-sim:4000
+    SIM_WEBHOOK_SECRET: ${SIM_WEBHOOK_SECRET:-change-me-webhook-secret}
+    TENANT_ID: ${TENANT_ID:-default}
+    LOG_LEVEL: ${LOG_LEVEL:-info}
+    LOG_FILE: /logs/backend.log
+    RESCAN_INTERVAL_SECONDS: ${RESCAN_INTERVAL_SECONDS:-120}
+    SCAN_DELETE_MODE: ${SCAN_DELETE_MODE:-full}
+    SCAN_TIMEOUT_SECONDS: ${SCAN_TIMEOUT_SECONDS:-300}
+    INVENTORY_RATE_PER_SECOND: ${INVENTORY_RATE_PER_SECOND:-8}
+    NEO4J_URI: bolt://neo4j:7687
+    NEO4J_USER: ${NEO4J_USER:-neo4j}
+    NEO4J_PASSWORD: ${NEO4J_PASSWORD:-neo4jneo4j}
+    # Empty: tracing is off. See README, "Traces".
+    OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-}
+  # Every process appends readable lines to backend.log in this folder.
+  volumes:
+    - ${LOG_DIR:-./logs}:/logs
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: daveio-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-dave}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-dave}
+      POSTGRES_DB: ${POSTGRES_DB:-dave}
+    ports:
+      - "${POSTGRES_PORT:-5432}:5432"
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-dave}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  neo4j:
+    image: neo4j:5-community
+    container_name: daveio-neo4j
+    restart: unless-stopped
+    environment:
+      # Format is user/password. Neo4j requires the password to be 8+ chars.
+      NEO4J_AUTH: ${NEO4J_USER:-neo4j}/${NEO4J_PASSWORD:-neo4jneo4j}
+      NEO4J_PLUGINS: '["apoc"]'
+      NEO4J_dbms_security_procedures_unrestricted: apoc.*
+      NEO4J_dbms_memory_heap_initial__size: 512m
+      NEO4J_dbms_memory_heap_max__size: 1G
+    ports:
+      - "${NEO4J_HTTP_PORT:-7474}:7474"   # browser UI
+      - "${NEO4J_BOLT_PORT:-7687}:7687"   # driver protocol
+    volumes:
+      - neo4j-data:/data
+      - neo4j-logs:/logs
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://localhost:7474 >/dev/null 2>&1 || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  # Trace viewer. Starts only with the `tracing` profile (README, "Traces").
+  # It keeps traces in memory; they are gone when it restarts.
+  jaeger:
+    image: jaegertracing/jaeger:2.23.0
+    profiles: ["tracing"]
+    restart: unless-stopped
+    ports:
+      - "${JAEGER_UI_PORT:-16686}:16686"   # browser UI and query API
+
+  inventory-sim:
+    build: ./inventory-sim
+    container_name: daveio-inventory-sim
+    restart: unless-stopped
+    environment:
+      SIM_WEBHOOK_URL: ${SIM_WEBHOOK_URL:-}
+      SIM_WEBHOOK_SECRET: ${SIM_WEBHOOK_SECRET:-change-me-webhook-secret}
+      SIM_SCALE: "20"
+    ports:
+      - "4000:4000"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"   # lets the sim call a backend running on your machine
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:4000/healthz >/dev/null 2>&1 || exit 1"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    # AOF so queued jobs survive a restart; noeviction because BullMQ breaks
+    # if Redis drops keys under memory pressure.
+    command: ["redis-server", "--appendonly", "yes", "--maxmemory-policy", "noeviction"]
+    volumes:
+      - redis-data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  # Applies database migrations, then exits. The worker waits for it.
+  migrate:
+    <<: *backend
+    restart: "no"
+    command: ["node", "dist/apps/migrate.js"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  # The webhook endpoint. Verifies and queues; talks only to Redis.
+  receiver:
+    <<: *backend
+    command: ["node", "dist/apps/receiver.main.js"]
+    environment:
+      <<: *backend-env
+      BACKEND_PORT: "3000"
+    ports:
+      - "${BACKEND_PORT:-3000}:3000"
+    depends_on:
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:3000/healthz >/dev/null 2>&1 || exit 1"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  # Scans, applies events, runs the checks. Scale with --scale worker=3.
+  worker:
+    <<: *backend
+    command: ["node", "dist/apps/worker.main.js"]
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+    # The worker and the consumer serve /healthz and /metrics on HEALTH_PORT (3001), inside the container only.
+    healthcheck: &internal-health
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:3001/healthz >/dev/null 2>&1 || exit 1"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  # Logs every finding.opened and finding.resolved event.
+  findings-consumer:
+    <<: *backend
+    command: ["node", "dist/apps/consumer.main.js"]
+    depends_on:
+      redis:
+        condition: service_healthy
+    healthcheck: *internal-health
+
+volumes:
+  postgres-data:
+  redis-data:
+  neo4j-data:
+  neo4j-logs:
